@@ -295,6 +295,12 @@ LIMIT 1`, taskID).Scan(&dependent)
 		}
 		sources = append(sources, id)
 	}
+	// Next closes rows on an error, after which Close returns nil: only Err
+	// reports a failure partway through the result set.
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
@@ -303,10 +309,7 @@ LIMIT 1`, taskID).Scan(&dependent)
 	}
 	remaining := int64(0)
 	if paused && deadline != nil {
-		remaining = int64(time.Until(*deadline).Seconds())
-		if remaining < 0 {
-			remaining = 0
-		}
+		remaining = max(int64(time.Until(*deadline).Seconds()), 0)
 	}
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
@@ -580,6 +583,11 @@ func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Write
 	return d.snapshotTaskArchive(taskID, llmRecords)
 }
 
+// Leases are process-local and must never survive an archive round trip.
+const archiveDreamerState = `SELECT task_id,enabled,revision,cursor_id,
+'' AS lease_token,NULL::timestamptz AS lease_until,next_at,budget_day,passes_today,
+input_tokens,output_tokens,last_error,last_run_at FROM task_dreamer_state WHERE task_id=$1`
+
 func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
@@ -612,6 +620,9 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
 		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
 		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
+		{"task_dreamer_state", archiveDreamerState, []any{taskID}},
+		{"task_dreamer_activity", `SELECT * FROM task_dreamer_activity WHERE task_id=$1 ORDER BY activity_id`, []any{taskID}},
+		{"task_dreamer_batches", `SELECT * FROM task_dreamer_batches WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
@@ -663,6 +674,12 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 			return nil, err
 		}
 		sources = append(sources, id)
+	}
+	// Next closes rows on an error, after which Close returns nil: only Err
+	// reports a failure partway through the result set.
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
